@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NARRATION_LIVE_CHECK: '0'
+      Narration__Provider: Disabled
+      ASPNETCORE_ENVIRONMENT: Development
+      API_URL: http://127.0.0.1:5057
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: src/web/package-lock.json
+
+      - name: Build backend solution
+        run: dotnet build src/api/InvisibleDefender.slnx
+
+      - name: Run offline backend checks
+        run: dotnet run --project tests/Analytics.Tests --no-build --no-restore
+
+      - name: Install frontend dependencies
+        run: npm --prefix src/web ci
+
+      - name: Build frontend
+        run: npm --prefix src/web run build
+
+      - name: Run frontend checks
+        run: npm --prefix src/web test
+
+      - name: Run local HTTP, SignalR and API-backed frontend checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          api_log="$RUNNER_TEMP/invisible-defender-api.log"
+          dotnet run --project src/api/InvisibleDefender.Api.csproj --no-build --no-restore --no-launch-profile --urls "$API_URL" >"$api_log" 2>&1 &
+          api_pid=$!
+          cleanup() {
+            result=$?
+            trap - EXIT
+            if [ "$result" -ne 0 ]; then
+              echo "API log:"
+              cat "$api_log"
+            fi
+            kill "$api_pid" 2>/dev/null || true
+            wait "$api_pid" 2>/dev/null || true
+            exit "$result"
+          }
+          trap cleanup EXIT
+
+          ready=0
+          for attempt in {1..60}; do
+            if curl --fail --silent --max-time 2 "$API_URL/api/health" >/dev/null; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$api_pid" 2>/dev/null; then
+              echo "API exited before becoming ready" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "API did not become healthy" >&2
+            exit 1
+          fi
+
+          node tests/Integration/smoke.mjs
+          PITCH_API_URL="$API_URL" npm --prefix src/web test
+          node tests/Integration/explanations.mjs
